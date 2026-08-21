@@ -14,12 +14,6 @@ Ensure you have the following installed:
 - [Git](https://git-scm.com/)
 - Node.js / Python / your language environment of choice
 
-### Cloning the Repository
-
-```bash
-git clone https://github.com/yats0x7/Open_Source.git
-cd Open_Source
-```
 
 
 ## 📄 License
