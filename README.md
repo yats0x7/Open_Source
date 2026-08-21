@@ -1,11 +1,7 @@
 # Open Source
 
-Welcome to the **Open Source** repository by [yats0x7](https://github.com/yats0x7).
-
-## 📌 Overview
-
-This repository is dedicated to open-source contributions, projects, experiments, and collaborative software development.
-
+Welcome to the **Open Source** repository by [yats0x7](https://github.com/yats0x7)
+:
 ## 🚀 Getting Started
 
 ### Prerequisites
