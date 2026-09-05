@@ -14,7 +14,6 @@ import pytest
 from polyagent.tools.browser import DEFAULT_ALLOWED_DOMAINS, is_allowed
 from polyagent.tools.shell import Shell
 
-
 # --- browser allowlist ----------------------------------------------------
 
 

@@ -261,24 +261,26 @@ class Agent:
         signals = self.arb.scan(self._markets, self._books, self._fee_bps)
         self._signals_found += len(signals)
 
-        for signal in signals:
-            decision = self.limits.evaluate(signal, self._books, assessment.scale)
+        # Named `candidate`, not `signal`: the stdlib `signal` module is imported
+        # at the top of this file for the shutdown handlers.
+        for candidate in signals:
+            decision = self.limits.evaluate(candidate, self._books, assessment.scale)
             if not decision.approved or decision.signal is None:
-                log.debug("scan.signal_rejected", kind=signal.kind, reason=decision.reason)
+                log.debug("scan.signal_rejected", kind=candidate.kind, reason=decision.reason)
                 continue
             result = await self.executor.execute(decision.signal, self._books)
             if not result.ok:
-                log.info("scan.execution_failed", kind=signal.kind, reason=result.reason)
+                log.info("scan.execution_failed", kind=candidate.kind, reason=result.reason)
                 if result.unwound is False and result.fills:
                     await self.telegram.send(
-                        f"⚠️ Partial fill left exposure on `{signal.kind}`: {result.reason}"
+                        f"⚠️ Partial fill left exposure on `{candidate.kind}`: {result.reason}"
                     )
                 continue
             self._trades += 1
             await self.telegram.send(
-                f"✅ `{signal.kind}` · {len(result.fills)} legs · "
+                f"✅ `{candidate.kind}` · {len(result.fills)} legs · "
                 f"cost `{result.cost_usd:.2f}` · expected edge "
-                f"`{decision.signal.edge_usd:.2f}` USD\n_{signal.rationale}_"
+                f"`{decision.signal.edge_usd:.2f}` USD\n_{candidate.rationale}_"
             )
             # The book we scanned is now stale for anything sharing a leg.
             break

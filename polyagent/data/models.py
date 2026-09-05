@@ -10,9 +10,10 @@ from __future__ import annotations
 
 import math
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Any, Iterable, Self
+from typing import Any, Self
 
 # Polymarket prices are probabilities in (0, 1) quoted in USDC with a tick size
 # of either 0.01 or 0.001 depending on the market.
