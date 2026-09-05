@@ -32,9 +32,11 @@ def test_complete_set_arb_is_found_when_yes_plus_no_below_one(strat):
     assert sig is not None
     assert sig.kind == "complete_set"
     assert sig.confidence == 1.0
-    # 100 shares cost 95, return 100.
-    assert sig.edge_usd == pytest.approx(5.0)
-    assert sig.edge_per_dollar == pytest.approx(5.0 / 95.0)
+    # Expected fill is 0.95 for a basket worth 1.00, but the quoted limits carry
+    # a 2-tick buffer per leg, so the *guaranteed* edge is 100 * (1 - 0.954).
+    assert sig.edge_usd == pytest.approx(4.6)
+    assert sig.edge_per_dollar == pytest.approx(4.6 / 95.4)
+    assert sig.meta["expected_edge_usd"] == pytest.approx(5.0)
     assert {leg.token_id for leg in sig.legs} == {"yes1", "no1"}
     assert all(leg.shares == pytest.approx(100) for leg in sig.legs)
 
@@ -70,7 +72,8 @@ def test_size_is_capped_by_the_thinner_leg(strat):
     sig = strat.scan_complete_set(m, books, fee_bps={})
     assert sig is not None
     assert all(leg.shares == pytest.approx(7) for leg in sig.legs)
-    assert sig.edge_usd == pytest.approx(7 * 0.10)
+    # 7 shares quoted at 0.402 + 0.502.
+    assert sig.edge_usd == pytest.approx(7 * (1 - 0.904))
 
 
 def test_optimum_stops_before_an_unprofitable_deeper_level(strat):
@@ -82,12 +85,14 @@ def test_optimum_stops_before_an_unprofitable_deeper_level(strat):
     }
     sig = strat.scan_complete_set(m, books, fee_bps={})
     assert sig is not None
-    # 50 shares: cost 0.80/share, edge 10.00. Going deeper costs 1.30/share.
+    # 50 shares: expected cost 0.80/share. Going deeper costs 1.30/share.
     assert all(leg.shares == pytest.approx(50) for leg in sig.legs)
-    assert sig.edge_usd == pytest.approx(10.0)
+    assert sig.meta["expected_edge_usd"] == pytest.approx(10.0)
+    assert sig.edge_usd == pytest.approx(50 * (1 - 0.804))
 
 
-def test_limit_price_is_the_worst_level_touched_not_the_top(strat):
+def test_limit_price_is_the_worst_level_touched_plus_a_buffer(strat):
+    """Quoting the expected fill exactly would mean never filling."""
     m = binary_market()
     books = {
         "yes1": book("yes1", asks=[(0.30, 40), (0.35, 60)]),
@@ -96,7 +101,33 @@ def test_limit_price_is_the_worst_level_touched_not_the_top(strat):
     sig = strat.scan_complete_set(m, books, fee_bps={})
     assert sig is not None
     yes_leg = next(leg for leg in sig.legs if leg.token_id == "yes1")
-    assert yes_leg.limit_price == pytest.approx(0.35)
+    assert yes_leg.limit_price == pytest.approx(0.35 + 0.002)
+
+
+def test_reported_edge_survives_paying_the_quoted_limit(strat):
+    """The headline edge must be the floor, not the hope."""
+    m = binary_market()
+    books = {
+        "yes1": book("yes1", asks=[(0.40, 100)]),
+        "no1": book("no1", asks=[(0.55, 100)]),
+    }
+    sig = strat.scan_complete_set(m, books, fee_bps={})
+    assert sig is not None
+    worst_cost = sum(leg.shares * leg.limit_price for leg in sig.legs)
+    payout = sig.legs[0].shares
+    assert sig.edge_usd == pytest.approx(payout - worst_cost)
+    assert sig.edge_usd > 0
+
+
+def test_edge_thinner_than_the_slippage_buffer_is_rejected(strat):
+    """An arb that only exists if nothing moves is not an arb."""
+    m = binary_market()
+    books = {
+        "yes1": book("yes1", asks=[(0.4985, 1_000)]),
+        "no1": book("no1", asks=[(0.4985, 1_000)]),
+    }
+    # Gross 0.003/share, but 2 ticks on each of two legs costs 0.004/share.
+    assert strat.scan_complete_set(m, books, fee_bps={}) is None
 
 
 def test_missing_book_yields_no_signal(strat):
@@ -127,7 +158,9 @@ def test_neg_risk_basket_found_when_yes_prices_sum_below_one(strat):
     assert sig is not None
     assert sig.kind == "neg_risk_basket"
     assert len(sig.legs) == 3
-    assert sig.edge_usd == pytest.approx(10.0)  # 100 shares at 0.90 -> 1.00
+    # 100 shares at an expected 0.90, quoted at 0.906 across three legs.
+    assert sig.meta["expected_edge_usd"] == pytest.approx(10.0)
+    assert sig.edge_usd == pytest.approx(100 * (1 - 0.906))
 
 
 def test_neg_risk_basket_rejected_when_sum_is_at_least_one(strat):

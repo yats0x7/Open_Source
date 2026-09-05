@@ -45,6 +45,17 @@ DEFAULT_MIN_PROFIT_USD = 0.50
 DEFAULT_MIN_EDGE_PER_DOLLAR = 0.005  # 0.5% on capital deployed
 PAYOUT_PER_SHARE = 1.0
 
+#: Ticks of headroom added to every leg's limit price.
+#:
+#: A limit set exactly at the expected fill is a limit that never fills: the
+#: book moves between the scan and the order, and by one tick is enough. So we
+#: quote a slightly worse price -- and then insist the basket is *still*
+#: profitable at that worse price. The edge a signal reports is therefore the
+#: guaranteed floor, not the optimistic case, which is what makes it safe for
+#: the treasury to treat a filled arb as booked profit.
+DEFAULT_SLIPPAGE_TICKS = 2
+DEFAULT_TICK_SIZE = 0.001
+
 
 class BasketPlan:
     """Sizing result for one partition."""
@@ -134,10 +145,35 @@ class StructuralArbStrategy:
         min_profit_usd: float = DEFAULT_MIN_PROFIT_USD,
         min_edge_per_dollar: float = DEFAULT_MIN_EDGE_PER_DOLLAR,
         require_neg_risk_flag: bool = True,
+        slippage_ticks: int = DEFAULT_SLIPPAGE_TICKS,
+        tick_size: float = DEFAULT_TICK_SIZE,
     ) -> None:
         self.min_profit_usd = min_profit_usd
         self.min_edge_per_dollar = min_edge_per_dollar
         self.require_neg_risk_flag = require_neg_risk_flag
+        self.slippage_buffer = slippage_ticks * tick_size
+
+    def _worst_case(
+        self, plan: BasketPlan, token_ids: list[str], fee_bps: list[int]
+    ) -> tuple[list[float], float, float] | None:
+        """Price the basket at the limits we will actually quote.
+
+        Returns ``(limit_prices, worst_case_cost, worst_case_profit)``, or
+        ``None`` if paying the buffered price would cost more than the dollar
+        the basket returns -- in which case there was never enough edge to
+        survive contact with a moving book.
+        """
+        limits: list[float] = []
+        cost = 0.0
+        for token_id, bps in zip(token_ids, fee_bps, strict=True):
+            fill = plan.fills[token_id]
+            limit = min(fill.worst_price + self.slippage_buffer, 1.0)
+            limits.append(limit)
+            cost += limit * plan.shares + taker_fee_usd(bps, limit, plan.shares)
+        profit = plan.shares * PAYOUT_PER_SHARE - cost
+        if profit <= 0:
+            return None
+        return limits, cost, profit
 
     # --- complete set ----------------------------------------------------
 
@@ -155,38 +191,50 @@ class StructuralArbStrategy:
         if any(b is None for b in leg_books):
             return None
 
+        token_ids = [yes.token_id, no.token_id]
         bps = [fee_bps.get(yes.token_id, 0), fee_bps.get(no.token_id, 0)]
         plan = plan_basket(leg_books, bps)  # type: ignore[arg-type]
-        if plan is None or not self._clears_floor(plan):
+        if plan is None:
+            return None
+        priced = self._worst_case(plan, token_ids, bps)
+        if priced is None:
+            return None
+        limits, cost, profit = priced
+        if not self._clears_floor(profit, cost):
             return None
 
         legs = tuple(
             Leg(
-                token_id=book.token_id,
+                token_id=token_id,
                 side=Side.BUY,
                 shares=plan.shares,
-                limit_price=plan.fills[book.token_id].worst_price,
+                limit_price=limit,
                 fee_bps=bps_i,
                 condition_id=market.condition_id,
             )
-            for book, bps_i in zip(leg_books, bps, strict=True)  # type: ignore[arg-type]
+            for token_id, limit, bps_i in zip(token_ids, limits, bps, strict=True)
         )
-        total_ask = sum(plan.fills[b.token_id].avg_price for b in leg_books)  # type: ignore[union-attr]
+        expected_price = sum(plan.fills[t].avg_price for t in token_ids)
         return Signal(
             strategy=self.name,
             kind="complete_set",
             legs=legs,
-            edge_usd=plan.profit_usd,
-            edge_per_dollar=plan.edge_per_dollar,
+            edge_usd=profit,
+            edge_per_dollar=profit / cost if cost > 0 else 0.0,
             confidence=1.0,
             cluster=f"cs:{market.condition_id}",
             condition_ids=(market.condition_id,),
             rationale=(
-                f"YES+NO assemble for {total_ask:.4f} net of book walk on "
-                f"{plan.shares:.1f} shares; redeem for 1.0000. "
-                f"Locked edge {plan.profit_usd:.2f} USD."
+                f"YES+NO assemble for {expected_price:.4f} on {plan.shares:.1f} shares "
+                f"and redeem for 1.0000. Quoting {sum(limits):.4f} to allow for "
+                f"movement, which still locks {profit:.2f} USD."
             ),
-            meta={"question": market.question, "basket_price": total_ask},
+            meta={
+                "question": market.question,
+                "expected_basket_price": expected_price,
+                "quoted_basket_price": sum(limits),
+                "expected_edge_usd": plan.profit_usd,
+            },
         )
 
     # --- negative-risk basket -------------------------------------------
@@ -218,9 +266,16 @@ class StructuralArbStrategy:
                 return None
             leg_books.append(book)
 
-        bps = [fee_bps.get(token.token_id, 0) for _, token in yes_tokens]
+        token_ids = [token.token_id for _, token in yes_tokens]
+        bps = [fee_bps.get(token_id, 0) for token_id in token_ids]
         plan = plan_basket(leg_books, bps)
-        if plan is None or not self._clears_floor(plan):
+        if plan is None:
+            return None
+        priced = self._worst_case(plan, token_ids, bps)
+        if priced is None:
+            return None
+        limits, cost, profit = priced
+        if not self._clears_floor(profit, cost):
             return None
 
         legs = tuple(
@@ -228,28 +283,35 @@ class StructuralArbStrategy:
                 token_id=token.token_id,
                 side=Side.BUY,
                 shares=plan.shares,
-                limit_price=plan.fills[token.token_id].worst_price,
+                limit_price=limit,
                 fee_bps=bps_i,
                 condition_id=market.condition_id,
             )
-            for (market, token), bps_i in zip(yes_tokens, bps, strict=True)
+            for (market, token), limit, bps_i in zip(yes_tokens, limits, bps, strict=True)
         )
-        basket_price = sum(plan.fills[t.token_id].avg_price for _, t in yes_tokens)
+        expected_price = sum(plan.fills[t].avg_price for t in token_ids)
         return Signal(
             strategy=self.name,
             kind="neg_risk_basket",
             legs=legs,
-            edge_usd=plan.profit_usd,
-            edge_per_dollar=plan.edge_per_dollar,
+            edge_usd=profit,
+            edge_per_dollar=profit / cost if cost > 0 else 0.0,
             confidence=1.0,
             cluster=f"nr:{event_id}",
             condition_ids=tuple(m.condition_id for m, _ in yes_tokens),
             rationale=(
                 f"{len(legs)} mutually exclusive YES legs assemble for "
-                f"{basket_price:.4f} on {plan.shares:.1f} shares; exactly one "
-                f"resolves to 1.0000. Locked edge {plan.profit_usd:.2f} USD."
+                f"{expected_price:.4f} on {plan.shares:.1f} shares; exactly one "
+                f"resolves to 1.0000. Quoting {sum(limits):.4f}, which still "
+                f"locks {profit:.2f} USD."
             ),
-            meta={"event_id": event_id, "legs": len(legs), "basket_price": basket_price},
+            meta={
+                "event_id": event_id,
+                "legs": len(legs),
+                "expected_basket_price": expected_price,
+                "quoted_basket_price": sum(limits),
+                "expected_edge_usd": plan.profit_usd,
+            },
         )
 
     # --- guards ----------------------------------------------------------
@@ -280,11 +342,9 @@ class StructuralArbStrategy:
             return "duplicate token across legs"
         return None
 
-    def _clears_floor(self, plan: BasketPlan) -> bool:
-        return (
-            plan.profit_usd >= self.min_profit_usd
-            and plan.edge_per_dollar >= self.min_edge_per_dollar
-        )
+    def _clears_floor(self, profit_usd: float, cost_usd: float) -> bool:
+        edge_per_dollar = profit_usd / cost_usd if cost_usd > 0 else 0.0
+        return profit_usd >= self.min_profit_usd and edge_per_dollar >= self.min_edge_per_dollar
 
     # --- driver ----------------------------------------------------------
 
