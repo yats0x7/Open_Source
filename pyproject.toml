@@ -1,0 +1,44 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "polyagent"
+version = "0.1.0"
+description = "Autonomous Polymarket research and trading agent that must earn its own running costs"
+requires-python = ">=3.11"
+dependencies = [
+    "py-clob-client>=0.34.6",
+    "httpx>=0.27",
+    "websockets>=12.0",
+    "apscheduler>=3.10",
+    "pydantic>=2.7",
+    "pydantic-settings>=2.3",
+    "anthropic>=0.40",
+    "feedparser>=6.0",
+    "tenacity>=8.3",
+    "structlog>=24.1",
+]
+
+[project.optional-dependencies]
+browser = ["playwright>=1.44"]
+dev = ["pytest>=8.2", "pytest-asyncio>=0.23", "hypothesis>=6.100", "ruff>=0.5"]
+
+[project.scripts]
+polyagent = "polyagent.main:cli"
+
+[tool.setuptools.packages.find]
+include = ["polyagent*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+filterwarnings = ["ignore::DeprecationWarning"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+ignore = ["E501"]
