@@ -150,11 +150,25 @@ class PolymarketClient:
 
     # --- trading (live only) --------------------------------------------
 
-    async def post_order(self, order_args: Any, order_type: str = "GTC") -> dict[str, Any]:
+    async def place_order(self, order_args: Any, order_type: str = "FOK") -> dict[str, Any]:
+        """Sign and post one order.
+
+        ``create_and_post_order`` in the SDK hardcodes GTC, but multi-leg
+        arbitrage needs fill-or-kill: a resting leg that fills minutes later,
+        after its partner already filled, is the exact exposure the strategy
+        exists to avoid. So we build and post in two steps to choose the type.
+        """
         if not self._settings.is_live:
-            raise RuntimeError("post_order called while in paper mode")
+            raise RuntimeError("place_order called while in paper mode")
         await ORDER_LIMITER.acquire()
-        return await self._call(self._client.create_and_post_order, order_args, order_type)
+        order = await self._call(self._client.create_order, order_args)
+        return await self._call(self._client.post_order, order, order_type)
+
+    async def cancel_order(self, order_id: str) -> Any:
+        if not self._settings.is_live:
+            return None
+        await ORDER_LIMITER.acquire()
+        return await self._call(self._client.cancel, order_id)
 
     async def cancel_all(self) -> Any:
         if not self._settings.is_live:

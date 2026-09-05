@@ -297,11 +297,13 @@ class Store:
 
     # --- costs and equity ------------------------------------------------
 
-    def record_cost(self, category: str, usd: float, detail: str | None = None) -> None:
+    def record_cost(
+        self, category: str, usd: float, detail: str | None = None, ts: float | None = None
+    ) -> None:
         with self.tx() as c:
             c.execute(
                 "INSERT INTO costs (ts, category, usd, detail) VALUES (?,?,?,?)",
-                (time.time(), category, usd, detail),
+                (ts if ts is not None else time.time(), category, usd, detail),
             )
 
     def costs_since(self, since_ts: float) -> float:
@@ -318,14 +320,27 @@ class Store:
         return {r["category"]: float(r["total"]) for r in rows}
 
     def record_equity(
-        self, cash: float, positions_value: float, realized: float, unrealized: float
+        self,
+        cash: float,
+        positions_value: float,
+        realized: float,
+        unrealized: float,
+        ts: float | None = None,
     ) -> None:
+        """``ts`` is overridable so history can be backfilled and tested."""
         with self.tx() as c:
             c.execute(
                 """INSERT OR REPLACE INTO equity_snapshots
                    (ts, cash, positions_value, equity, realized_pnl, unrealized_pnl)
                    VALUES (?,?,?,?,?,?)""",
-                (time.time(), cash, positions_value, cash + positions_value, realized, unrealized),
+                (
+                    ts if ts is not None else time.time(),
+                    cash,
+                    positions_value,
+                    cash + positions_value,
+                    realized,
+                    unrealized,
+                ),
             )
 
     def equity_at_or_before(self, ts: float) -> float | None:
