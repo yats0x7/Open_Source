@@ -25,7 +25,7 @@ import structlog
 
 from polyagent.brain.calibration import CalibrationGate
 from polyagent.brain.thesis import Verdict
-from polyagent.data.models import Market, Outcome, OrderBook, Side
+from polyagent.data.models import Market, OrderBook, Outcome, Side
 from polyagent.risk.sizing import propose_stake
 from polyagent.strategies.base import Leg, Signal
 from polyagent.strategies.fees import taker_fee_usd

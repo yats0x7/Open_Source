@@ -1,21 +1,299 @@
-# Open Source
+# polyagent
 
-Welcome to the **Open Source** repository by [yats0x7](https://github.com/yats0x7).
+An autonomous agent that watches Polymarket, finds mispriced positions, sizes
+them itself, and is required to earn more than it costs to run. If it does not,
+it shuts itself down.
 
-## 📌 Overview
+It runs on a small cloud VM, not your laptop. You talk to it through Telegram.
+It has its own headless browser and a sandboxed terminal, so it can read a
+resolution source or work through a file without being handed one.
 
-This repository is dedicated to open-source contributions, projects, experiments, and collaborative software development.
+**It ships in paper mode.** Live trading is fully implemented and switched off.
+Read [Before you consider live trading](#before-you-consider-live-trading).
 
-## 🚀 Getting Started
+---
 
-### Prerequisites
+## The premise
 
-Ensure you have the following installed:
-- [Git](https://git-scm.com/)
-- Node.js / Python / your language environment of choice
+> Pay for yourself or you die.
 
+Implemented literally, in [`polyagent/risk/treasury.py`](polyagent/risk/treasury.py):
 
+- The agent knows what it costs to exist — the VM, amortised daily, plus every
+  dollar of Claude API spend, priced from `response.usage` on each call.
+- Every 30 days it compares trading P&L against that cost.
+- Two consecutive windows in the red, after a 60-day grace period, and it stops
+  trading permanently, posts a post-mortem to Telegram, and stays dead across
+  restarts. Only you can revive it, and it will argue with you first.
 
-## 📄 License
+The same rule runs in paper mode, where the P&L is simulated but the bill is
+real. That is the point: if a simulated edge cannot cover a real invoice, live
+capital would only have lost money faster.
 
-This project is licensed under the [MIT License](LICENSE) (or open for contribution).
+---
+
+## Where the edge actually comes from
+
+Ranked by how much they are worth, which is roughly the inverse of how exciting
+they sound.
+
+### 1. Structural arbitrage — provable, needs no model
+
+If a set of tokens partitions the outcome space, exactly one resolves to $1.
+Buying `n` shares of every token in the set returns exactly `n` dollars. When
+the basket costs less than that net of fees, the difference is locked in
+regardless of what happens in the world.
+
+- **Complete set** — YES and NO of one binary market, redeemable together for
+  $1 through the CTF contract.
+- **Negative-risk basket** — YES across a group of mutually exclusive markets
+  sharing an event.
+
+Sizing walks the real order book and stops at the profit-maximising breakpoint,
+so it never pays through its own edge. This path uses no LLM, no sentiment and
+no forecast, which is why it is the one expected to cover the bills.
+
+The dangerous case is the basket. If the outcomes are not genuinely exhaustive,
+buying every listed YES is not arbitrage, it is a large naked bet in a
+convincing costume. Every guard in `_validate_basket` exists because of that,
+and none should be relaxed for yield.
+
+### 2. Forecasting — a belief, and gated like one
+
+Claude researches a shortlisted market with web search, its browser and its
+shell, then produces a probability. It is not shown the market price while
+researching, because anchoring on the price produces a number a hair away from
+it, which is worth nothing.
+
+That forecast **cannot trade** until its category has beaten the *market's own*
+Brier score over at least 30 resolved questions. Being accurate is not the test.
+Agreeing with the price scores well and adds nothing; the only question is
+whether the model beats the price it would be trading against. Until it does,
+forecasts are recorded and scored and never sized.
+
+### On X / Twitter sentiment
+
+Deliberately demoted to one optional feature behind an interface, off by
+default. As of February 2026 the official X API is pay-per-use at roughly
+**$0.005 per post read** with no free tier. At any useful scan volume that
+single line item dwarfs everything else here and would, by itself, trip the
+die-switch. Cheaper third-party resellers are scrapers with real continuity
+risk.
+
+Sentiment is also the weakest edge in prediction markets — it is the first thing
+everyone reaches for, and it is mostly already in the price. The default
+sentiment inputs are free: news RSS, order-flow imbalance, and the resolution
+sources themselves.
+
+---
+
+## Risk and sizing
+
+Strategies propose. [`polyagent/risk/limits.py`](polyagent/risk/limits.py)
+disposes, and it is the only thing that decides how large a trade gets.
+
+| Limit | Default |
+|---|---|
+| Kelly fraction | ¼ Kelly |
+| Per position | 2% of bankroll |
+| Per correlated cluster | 6% |
+| Total deployed | 20% |
+| Share of book depth inside the limit price | 10% |
+| Soft drawdown → sizing halved | −10% |
+| Hard drawdown → no new positions | −25% |
+
+Multi-leg signals scale **uniformly** across legs. A limit that trimmed one leg
+of a basket would silently convert a hedged position into a directional one, so
+a signal that cannot be scaled down far enough is rejected rather than reshaped.
+
+On Polymarket the binding constraint is almost always book depth, not Kelly.
+
+---
+
+## Quick start (local, paper)
+
+```bash
+python3 -m venv .venv && .venv/bin/pip install -e ".[dev]"
+.venv/bin/pytest -q                      # 117 tests, fully offline
+
+cp deploy/.env.example .env              # edit: Telegram token is the useful part
+.venv/bin/polyagent
+```
+
+With no `POLYAGENT_ANTHROPIC_API_KEY` the reasoning layer is simply off and the
+agent runs structural arbitrage alone. That is a legitimate way to run it.
+
+---
+
+## Deploy (the part that matters)
+
+The agent is supposed to survive your laptop being shut, your wifi dying, and
+the VM rebooting. This is that.
+
+### 1. A VM
+
+**Hetzner CX22** (2 vCPU / 4 GB / 40 GB), Nuremberg or Falkenstein, about
+€3.79/month. Ubuntu 24.04. Anything comparable works; this is chosen for being
+cheap, reliable and always-on. Avoid free tiers that reclaim instances.
+
+```bash
+ssh root@YOUR_VM
+adduser --disabled-password --gecos "" agent && usermod -aG sudo agent
+curl -fsSL https://get.docker.com | sh && usermod -aG docker agent
+# lock down SSH: PasswordAuthentication no, PermitRootLogin no
+systemctl restart ssh
+```
+
+### 2. Telegram
+
+Message [@BotFather](https://t.me/BotFather) → `/newbot` → copy the token.
+Message [@userinfobot](https://t.me/userinfobot) → copy your numeric chat id.
+Only that chat id can issue commands; anyone can find a bot by its username, so
+without the check `/halt` would be a stranger's button.
+
+### 3. Ship it
+
+```bash
+su - agent
+git clone https://github.com/yats0x7/option.git && cd option/deploy
+cp .env.example .env && chmod 600 .env && nano .env
+./deploy.sh
+```
+
+`deploy.sh` backs up the SQLite database, pulls the newest image and restarts.
+It is safe to re-run and is the entire update procedure.
+
+### 4. Confirm it survives a reboot
+
+```bash
+sudo reboot
+# wait, then from your phone: /status
+```
+
+If the status message comes back without you touching the VM, you are done.
+
+### CI
+
+`.github/workflows/test.yml` runs lint and the suite on every push.
+`.github/workflows/build.yml` builds the image and pushes it to GHCR, which is
+what `deploy.sh` pulls.
+
+---
+
+## Talking to it
+
+| Command | |
+|---|---|
+| `/status` | health tier, equity, drawdown, daily burn, runway |
+| `/positions` | open positions marked at the bid |
+| `/report` | the full daily report on demand |
+| `/costs` | lifetime cost by category and current burn |
+| `/calibration` | model Brier vs market Brier, per category |
+| `/halt` | stop opening positions |
+| `/resume` | undo a halt |
+| `/revive` | undo a death (requires `confirm`) |
+
+It sends a daily report at ~06:30 IST, a message on every fill, on every
+settlement, and once when it dies.
+
+---
+
+## What it costs
+
+| | Monthly |
+|---|---|
+| Hetzner CX22 | ~₹360 (€3.79) |
+| Claude API (Haiku triage, gated Opus thesis) | ~₹400–900, hard-capped |
+| Polymarket, Gamma, RSS data | ₹0 |
+| **Total to beat** | **~₹800–1,300** |
+| X API, if you ever enable it | ₹4,000+ — the reason it is off |
+
+Set `POLYAGENT_INFRA_MONTHLY_USD` to your real hosting bill. That number is the
+denominator of the die-switch, so understating it lets a losing agent live.
+
+---
+
+## Before you consider live trading
+
+Two separate things, and neither is a formality.
+
+**Has it earned it?** Live mode should follow at least 60 days of paper results
+where `/report` shows trading P&L consistently exceeding cost, and
+`/calibration` shows the model beating the market in the categories you intend
+to trade. If it has not cleared its own die-switch on paper, live capital is
+not the fix.
+
+**Is it lawful for you?** This matters more, and it is why the live path ships
+disabled. If you are in India:
+
+- The **Promotion and Regulation of Online Gaming Act, 2025** (assent 22 August
+  2025) bans online money games. Opinion- and prediction-trading platforms were
+  explicitly swept in — Probo, TradeX and others shut down their real-money
+  businesses. Penalties reach three years' imprisonment and ₹1 crore.
+- **FEMA's Liberalised Remittance Scheme** prohibits outward remittance for
+  betting or gambling, and for *any purpose that is illegal in India even if it
+  is legal in the destination country*.
+- Crypto adds 30% plus cess on VDA gains, 1% TDS, no loss set-off, and Schedule
+  FA disclosure for holdings on foreign platforms.
+- Polymarket's own terms separately exclude US persons and prohibited
+  localities, and it geoblocks by IP.
+
+None of that is legal advice, and none of it improves by being ignored. Paper
+mode is genuinely useful on its own — a forecasting engine with a measured
+calibration record is a real thing to have. Treat live as a separate decision
+that needs your own professional advice.
+
+If you do enable it, it takes two settings, not one:
+
+```bash
+POLYAGENT_TRADING_MODE=live
+POLYAGENT_LIVE_ACK=I ACCEPT LIVE TRADING RISK
+```
+
+plus credentials. Use a dedicated wallet holding only what you can lose.
+
+**One thing the arbitrage guarantee does not cover:** it is riskless at
+*settlement*, not at *execution*. Polymarket has no atomic multi-order, so a
+basket is placed leg by leg. Every leg is fill-or-kill, the thinnest leg goes
+first so a failure costs nothing, and if a later leg fails the filled ones are
+sold straight back into the bid. That realises a small known loss instead of
+leaving an unplanned directional bet. Watch the unwind rate: if it climbs, the
+sizing is too aggressive for the depth available.
+
+---
+
+## Layout
+
+```
+polyagent/
+  clients/      Gamma discovery, CLOB wrapper, client-side rate limiting
+  data/         domain model with book-walking fill math; SQLite store
+  strategies/   structural arbitrage, forecast, fee model
+  brain/        triage (Haiku), thesis (Opus), calibration gate, token pricing
+  risk/         Kelly sizing, portfolio limits, treasury and the die-switch
+  execution/    portfolio ledger, paper fills, live FOK + unwind, router
+  tools/        the agent's own browser and terminal, both sandboxed
+  control/      Telegram bot and report rendering
+  main.py       asyncio supervisor: scan, forecast, settle, housekeeping
+deploy/         Dockerfile, compose, deploy.sh, .env.example
+```
+
+State lives in `var/polyagent.db`. It is the agent's memory — positions, cost
+history, forecasts, and the death flag. Back it up; `deploy.sh` already does.
+
+---
+
+## Development
+
+```bash
+.venv/bin/pytest -q
+.venv/bin/ruff check polyagent tests
+```
+
+The suite is fully offline. Strategies run against recorded books and the agent
+runs against stub clients, so nothing needs Polymarket access or an API key —
+which is what lets CI run it and what let it be built in an environment where
+`*.polymarket.com` is blocked at the egress proxy.
+
+The tests are weighted toward false positives on purpose. A missed arb costs
+nothing; a phantom one costs the position.

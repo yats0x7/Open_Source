@@ -166,7 +166,7 @@ class ThesisBrain:
         )
         messages: list[dict[str, Any]] = [{"role": "user", "content": question}]
 
-        for round_index in range(MAX_TOOL_ROUNDS):
+        for _round in range(MAX_TOOL_ROUNDS):
             response = await self._client.create(
                 model=self._model,
                 purpose="thesis",

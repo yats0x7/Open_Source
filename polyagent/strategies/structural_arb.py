@@ -32,7 +32,7 @@ from __future__ import annotations
 
 import structlog
 
-from polyagent.data.models import Market, Outcome, OrderBook, Side
+from polyagent.data.models import Market, OrderBook, Outcome, Side
 from polyagent.strategies.base import Leg, Signal
 from polyagent.strategies.fees import taker_fee_usd
 

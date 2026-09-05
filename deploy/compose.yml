@@ -1,0 +1,34 @@
+services:
+  polyagent:
+    image: ${POLYAGENT_IMAGE:-ghcr.io/yats0x7/polyagent:latest}
+    container_name: polyagent
+    # The whole premise is that this keeps running when your laptop does not.
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      - ./var:/app/var
+    # A prediction-market agent is not CPU-hungry; capping it keeps a runaway
+    # loop from taking the box down with it.
+    deploy:
+      resources:
+        limits:
+          cpus: "1.5"
+          memory: 2G
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+    healthcheck:
+      # The agent writes an equity snapshot every housekeeping cycle (5 min).
+      # If the newest one is over 30 minutes old the loop has wedged.
+      test:
+        - CMD-SHELL
+        - >-
+          sqlite3 /app/var/polyagent.db
+          "SELECT CASE WHEN MAX(ts) > strftime('%s','now') - 1800 THEN 0 ELSE 1 END
+           FROM equity_snapshots" | grep -q '^0$'
+      interval: 5m
+      timeout: 20s
+      retries: 3
+      start_period: 10m
