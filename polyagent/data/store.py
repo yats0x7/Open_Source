@@ -390,6 +390,32 @@ class Store:
             )
         return cur.rowcount
 
+    def calibration_by_category(self, min_samples: int = 1) -> dict[str, tuple[float, float, int]]:
+        """Model Brier vs the market's own Brier on the same resolved forecasts.
+
+        Accuracy alone proves nothing here: a market priced at 0.95 that resolves
+        YES makes any model that says "probably" look good. The only question
+        that matters is whether the model beats the price it would have traded
+        against, so both scores are computed over the identical sample.
+
+        Returns ``{category: (model_brier, market_brier, n)}``; lower is better.
+        """
+        rows = self._conn.execute(
+            """SELECT COALESCE(category, 'uncategorised') AS cat,
+                      AVG(brier) AS model_brier,
+                      AVG((p_market - CAST(outcome AS REAL)) *
+                          (p_market - CAST(outcome AS REAL))) AS market_brier,
+                      COUNT(*) AS n
+               FROM forecasts
+               WHERE resolved = 1 AND brier IS NOT NULL AND outcome IS NOT NULL
+               GROUP BY cat HAVING n >= ?""",
+            (min_samples,),
+        )
+        return {
+            r["cat"]: (float(r["model_brier"]), float(r["market_brier"]), int(r["n"]))
+            for r in rows
+        }
+
     def brier_by_category(self, min_samples: int = 1) -> dict[str, tuple[float, int]]:
         rows = self._conn.execute(
             """SELECT COALESCE(category, 'uncategorised') AS cat,

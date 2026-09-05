@@ -132,7 +132,20 @@ def parse_market(raw: dict[str, Any]) -> Market | None:
         category=raw.get("category") or raw.get("seriesSlug"),
         active=bool(raw.get("active", True)),
         closed=bool(raw.get("closed", False)),
+        outcome_prices=_prices(raw),
     )
+
+
+def _prices(raw: dict[str, Any]) -> tuple[float, ...]:
+    """Final outcome prices, present once a market resolves."""
+    values = _maybe_json_list(raw.get("outcomePrices") or raw.get("outcome_prices"))
+    out: list[float] = []
+    for value in values:
+        try:
+            out.append(float(value))
+        except (TypeError, ValueError):
+            return ()
+    return tuple(out)
 
 
 class GammaClient:
@@ -180,3 +193,33 @@ class GammaClient:
                 break
         log.info("gamma.fetched", count=len(markets))
         return markets[:limit]
+
+    async def fetch_by_condition_ids(self, condition_ids: list[str]) -> dict[str, Market]:
+        """Look up specific markets, open or closed, to settle positions.
+
+        Gamma's filter parameter for this has changed names across versions, so
+        both known spellings are tried before giving up. Failing to find a
+        market here is safe -- settlement simply does not happen this cycle and
+        is retried next time -- whereas guessing would move money.
+        """
+        found: dict[str, Market] = {}
+        for param in ("condition_ids", "conditionIds"):
+            remaining = [cid for cid in condition_ids if cid not in found]
+            if not remaining:
+                break
+            for chunk_start in range(0, len(remaining), 20):
+                chunk = remaining[chunk_start : chunk_start + 20]
+                await MARKET_DATA_LIMITER.acquire()
+                try:
+                    resp = await self._client.get("/markets", params=[(param, c) for c in chunk])
+                    resp.raise_for_status()
+                except httpx.HTTPError as exc:
+                    log.warning("gamma.lookup_failed", param=param, error=str(exc))
+                    break
+                payload = resp.json()
+                rows = payload if isinstance(payload, list) else payload.get("data", [])
+                for raw in rows:
+                    market = parse_market(raw)
+                    if market is not None and market.condition_id in condition_ids:
+                        found[market.condition_id] = market
+        return found

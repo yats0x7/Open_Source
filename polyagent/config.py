@@ -59,7 +59,7 @@ class Settings(BaseSettings):
 
     # --- brain -----------------------------------------------------------
     anthropic_api_key: str = ""
-    triage_model: str = "claude-haiku-4-5-20251001"
+    triage_model: str = "claude-haiku-4-5"
     thesis_model: str = "claude-opus-5"
     llm_monthly_budget_usd: float = Field(default=12.0, ge=0)
 

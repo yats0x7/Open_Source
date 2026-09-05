@@ -225,6 +225,27 @@ class Market:
     active: bool = True
     closed: bool = False
     fee_bps: int = 0
+    outcome_prices: tuple[float, ...] = ()
+    """Final prices once resolved, parallel to ``tokens``. Empty while open."""
+
+    @property
+    def winning_token(self) -> Token | None:
+        """The token that resolved to 1, or None if not cleanly resolved.
+
+        Deliberately strict: settlement moves money, so anything ambiguous --
+        a length mismatch, no clear winner, or more than one winner -- returns
+        None and the position is left alone for a human to look at.
+        """
+        if not self.closed or len(self.outcome_prices) != len(self.tokens):
+            return None
+        winners = [
+            token
+            for token, price in zip(self.tokens, self.outcome_prices, strict=True)
+            if price >= 0.99
+        ]
+        if len(winners) != 1:
+            return None
+        return winners[0]
 
     @property
     def is_binary(self) -> bool:

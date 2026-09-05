@@ -22,11 +22,18 @@ from tests.conftest import book
 class StubGamma:
     def __init__(self, markets):
         self._markets = markets
+        self._resolved = []
         self.calls = 0
 
     async def fetch_open_markets(self, **_):
         self.calls += 1
         return self._markets
+
+    async def fetch_by_condition_ids(self, condition_ids):
+        return {m.condition_id: m for m in self._resolved if m.condition_id in condition_ids}
+
+    def resolve(self, markets):
+        self._resolved = markets
 
     async def aclose(self):
         return None
@@ -190,3 +197,79 @@ def test_health_scale_from_treasury_reaches_sizing(tmp_path):
     run(impaired._scan_cycle())
     assert impaired.treasury.assess(880.0).tier is HealthTier.SOFT_DRAWDOWN
     assert impaired.portfolio.deployed_usd() == pytest.approx(full * 0.5, rel=0.05)
+
+
+# --- settlement -----------------------------------------------------------
+
+
+def resolved_market(winner_price=1.0):
+    m = arb_market()
+    return Market(
+        condition_id=m.condition_id,
+        question=m.question,
+        tokens=m.tokens,
+        closed=True,
+        active=False,
+        outcome_prices=(winner_price, 1.0 - winner_price),
+    )
+
+
+def test_settlement_realises_the_arb_profit(agent):
+    run(agent._scan_cycle())
+    deployed = agent.portfolio.deployed_usd()
+    assert deployed > 0
+
+    agent.gamma.resolve([resolved_market(winner_price=1.0)])
+    run(agent._settle_cycle())
+
+    assert agent.portfolio.open_positions() == []
+    # The basket returns $1 per share regardless of which side won.
+    assert agent.portfolio.realized_pnl() > 0
+    assert agent.portfolio.cash > 1_000.0
+
+
+def test_settlement_is_side_agnostic_for_a_complete_set(agent):
+    """The whole point of the hedge: the losing leg does not matter."""
+    run(agent._scan_cycle())
+    agent.gamma.resolve([resolved_market(winner_price=0.0)])  # NO wins instead
+    run(agent._settle_cycle())
+    assert agent.portfolio.open_positions() == []
+    assert agent.portfolio.cash > 1_000.0
+
+
+def test_ambiguous_resolution_is_left_alone(agent):
+    """Two winners, or none, must not settle anything automatically."""
+    run(agent._scan_cycle())
+    before = agent.portfolio.deployed_usd()
+    ambiguous = Market(
+        condition_id="0xc1",
+        question="Will X happen?",
+        tokens=arb_market().tokens,
+        closed=True,
+        outcome_prices=(1.0, 1.0),
+    )
+    agent.gamma.resolve([ambiguous])
+    run(agent._settle_cycle())
+    assert agent.portfolio.deployed_usd() == pytest.approx(before)
+    assert len(agent.portfolio.open_positions()) == 2
+
+
+def test_open_market_does_not_settle(agent):
+    run(agent._scan_cycle())
+    agent.gamma.resolve([arb_market()])  # still open
+    run(agent._settle_cycle())
+    assert len(agent.portfolio.open_positions()) == 2
+
+
+def test_settlement_scores_open_forecasts(agent):
+    agent.store.record_forecast("0xc1", "yes1", "politics", 0.8, 0.5, "m")
+    run(agent._scan_cycle())
+    agent.gamma.resolve([resolved_market(winner_price=1.0)])
+    run(agent._settle_cycle())
+
+    scores = agent.store.calibration_by_category(min_samples=1)
+    assert "politics" in scores
+    model_brier, market_brier, n = scores["politics"]
+    assert n == 1
+    assert model_brier == pytest.approx(0.04)   # (0.8 - 1)^2
+    assert market_brier == pytest.approx(0.25)  # (0.5 - 1)^2
