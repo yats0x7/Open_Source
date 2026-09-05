@@ -23,24 +23,38 @@ from datetime import UTC, datetime
 
 import structlog
 
+from polyagent.brain.calibration import CalibrationGate
+from polyagent.brain.client import BrainClient, BrainUnavailable, BudgetExhausted
+from polyagent.brain.thesis import ThesisBrain
+from polyagent.brain.triage import TriageBrain
 from polyagent.clients.gamma import GammaClient
 from polyagent.clients.polymarket import EdgeChallengeError, PolymarketClient
 from polyagent.config import Settings, get_settings
 from polyagent.control.reports import nightly_report, positions_block, status_line
 from polyagent.control.telegram import TelegramControl
-from polyagent.data.models import Market, OrderBook
+from polyagent.data.models import Fill, Market, OrderBook, Outcome, Side
 from polyagent.data.store import Store
 from polyagent.execution.portfolio import Portfolio
 from polyagent.execution.router import build_executor
 from polyagent.logging_setup import configure as configure_logging
 from polyagent.risk.limits import LimitConfig, LimitEngine
 from polyagent.risk.treasury import HealthTier, Treasury
+from polyagent.strategies.llm_forecast import LLMForecastStrategy
 from polyagent.strategies.structural_arb import StructuralArbStrategy
+from polyagent.tools.browser import Browser
+from polyagent.tools.shell import Shell
 
 log = structlog.get_logger(__name__)
 
 MARKET_REFRESH_SECONDS = 900
 HOUSEKEEPING_SECONDS = 300
+FORECAST_SECONDS = 3_600
+SETTLE_SECONDS = 1_800
+#: Deep analyses per forecast cycle. The binding constraint is the LLM budget,
+#: not time, so this stays small and the shortlist is worked through gradually.
+THESIS_PER_CYCLE = 4
+#: Do not pay to re-analyse the same market more often than this.
+REANALYSIS_COOLDOWN = 86_400
 REPORT_HOUR_UTC = 1  # ~06:30 IST
 SNAPSHOT_RETENTION_DAYS = 14
 
@@ -64,6 +78,23 @@ class Agent:
             ),
         )
         self.arb = StructuralArbStrategy()
+
+        # Reasoning layer. Everything here is optional: with no API key the
+        # agent still runs structural arbitrage, which needs no model at all.
+        self.brain = BrainClient(settings, self.treasury)
+        self.calibration = CalibrationGate(self.store)
+        self.triage = TriageBrain(self.brain, settings.triage_model)
+        self.browser = Browser()
+        self.shell = Shell(settings.data_dir / "work")
+        self.thesis = ThesisBrain(
+            self.brain, settings.thesis_model, browser=self.browser, shell=self.shell
+        )
+        self.forecast = LLMForecastStrategy(
+            self.calibration,
+            kelly_multiplier=settings.kelly_fraction,
+            min_edge=settings.min_edge,
+        )
+
         self.telegram = TelegramControl(settings.telegram_bot_token, settings.telegram_chat_id)
         self._register_commands()
 
@@ -74,6 +105,8 @@ class Agent:
         self._fee_bps: dict[str, int] = {}
         self._last_market_refresh = 0.0
         self._last_report_day: str | None = self.store.get_state("last_report_day")
+        self._assessments: dict[str, object] = {}
+        self._analysed: dict[str, float] = dict(self.store.get_state("analysed_at", {}) or {})
         self._stopping = asyncio.Event()
 
         # Counters reset by the daily report.
@@ -136,6 +169,10 @@ class Agent:
             lines.append(f"\nDaily burn: `{self.treasury.daily_burn():.3f}` USD")
             return "\n".join(lines)
 
+        @tg.command("calibration")
+        async def _calibration(_: list[str]) -> str:
+            return self.calibration.summary()
+
         @tg.command("help")
         async def _help(_: list[str]) -> str:
             return (
@@ -144,6 +181,7 @@ class Agent:
                 "`/positions` open positions\n"
                 "`/report` full daily report\n"
                 "`/costs` cost breakdown\n"
+                "`/calibration` forecast score vs the market\n"
                 "`/halt` stop opening positions\n"
                 "`/resume` undo a halt\n"
                 "`/revive` undo a death (needs `confirm`)"
@@ -247,6 +285,142 @@ class Agent:
 
         self.portfolio.snapshot(self._books)
 
+    # --- forecasting -----------------------------------------------------
+
+    def _yes_prices(self) -> dict[str, float]:
+        """Best YES ask per market, for triage context."""
+        prices: dict[str, float] = {}
+        for market in self._markets:
+            token = market.token_for(Outcome.YES)
+            if token is None:
+                continue
+            book = self._books.get(token.token_id)
+            if book is not None and book.best_ask is not None:
+                prices[market.condition_id] = book.best_ask
+        return prices
+
+    def _due_for_analysis(self, condition_id: str, now: float) -> bool:
+        last = self._analysed.get(condition_id, 0.0)
+        return now - last > REANALYSIS_COOLDOWN
+
+    async def _forecast_cycle(self) -> None:
+        """Triage everything cheaply, then think hard about a few markets.
+
+        Runs even when drawdown limits block trading: forecasts are how the
+        calibration gate accumulates evidence, and that evidence is worth more
+        than the small amount of budget it costs. It does not run when the agent
+        is dead -- a dead agent spends nothing.
+        """
+        if not self.brain.enabled or not self._markets:
+            return
+        assessment = self.treasury.assess(self.portfolio.equity(self._marks()))
+        if assessment.tier is HealthTier.DEAD:
+            return
+        if self.treasury.llm_budget_remaining() <= 0:
+            log.info("forecast.budget_exhausted")
+            return
+
+        try:
+            assessments = await self.triage.assess(self._markets, self._yes_prices())
+        except (BudgetExhausted, BrainUnavailable) as exc:
+            log.info("forecast.triage_skipped", reason=str(exc))
+            return
+        self._assessments.update(assessments)
+
+        now = time.time()
+        by_id = {m.condition_id: m for m in self._markets}
+        shortlist = [
+            by_id[cid]
+            for cid, a in assessments.items()
+            if a.worth_analysis and cid in by_id and self._due_for_analysis(cid, now)
+        ]
+        shortlist.sort(key=lambda m: m.liquidity_usd, reverse=True)
+
+        for market in shortlist[:THESIS_PER_CYCLE]:
+            try:
+                verdict = await self.thesis.analyse(market)
+            except (BudgetExhausted, BrainUnavailable) as exc:
+                log.info("forecast.analysis_stopped", reason=str(exc))
+                break
+            self._analysed[market.condition_id] = time.time()
+            self.store.set_state("analysed_at", self._analysed)
+            if verdict is None:
+                continue
+
+            info = self._assessments.get(market.condition_id)
+            category = info.category if info else None
+            cluster = info.cluster if info else None
+            yes = market.token_for(Outcome.YES)
+            yes_book = self._books.get(yes.token_id) if yes else None
+            p_market = yes_book.best_ask if yes_book and yes_book.best_ask else 0.5
+
+            # Recorded whether or not it is tradeable: this is the sample the
+            # calibration gate will eventually be judged on.
+            self.store.record_forecast(
+                condition_id=market.condition_id,
+                token_id=yes.token_id if yes else "",
+                category=category,
+                p_model=verdict.probability,
+                p_market=p_market,
+                model=self.settings.thesis_model,
+                rationale=verdict.rationale[:2_000],
+            )
+
+            if not assessment.can_trade:
+                continue
+            signal = self.forecast.build_signal(
+                market, verdict, self._books, self.portfolio.starting_bankroll,
+                category, cluster, self._fee_bps,
+            )
+            if signal is None:
+                continue
+            decision = self.limits.evaluate(signal, self._books, assessment.scale)
+            if not decision.approved or decision.signal is None:
+                continue
+            result = await self.executor.execute(decision.signal, self._books)
+            if result.ok:
+                self._trades += 1
+                await self.telegram.send(
+                    f"🧠 `forecast` on _{market.question[:80]}_\n"
+                    f"cost `{result.cost_usd:.2f}` · EV `{decision.signal.edge_usd:.2f}` USD\n"
+                    f"{signal.rationale[:300]}"
+                )
+
+    # --- settlement ------------------------------------------------------
+
+    async def _settle_cycle(self) -> None:
+        """Realise P&L on resolved markets and score the forecasts they close.
+
+        Without this the treasury never sees a completed trade: equity stays
+        marked at stale bids and the die-switch has nothing real to judge.
+        """
+        held = {p.condition_id for p in self.portfolio.open_positions() if p.condition_id}
+        if not held:
+            return
+        resolved = await self.gamma.fetch_by_condition_ids(sorted(held))
+        for condition_id, market in resolved.items():
+            winner = market.winning_token
+            if winner is None:
+                continue
+            self.store.resolve_forecasts(condition_id, winner.token_id)
+            for position in self.portfolio.open_positions():
+                if position.condition_id != condition_id:
+                    continue
+                payout = 1.0 if position.token_id == winner.token_id else 0.0
+                self.portfolio.apply_fill(
+                    Fill(position.token_id, Side.SELL, position.shares, payout, 0.0, time.time()),
+                    condition_id=condition_id,
+                    strategy="settlement",
+                    cluster=position.cluster,
+                    mode=self.executor.mode,
+                )
+            log.info("settle.resolved", condition_id=condition_id, winner=winner.outcome)
+            await self.telegram.send(
+                f"🏁 Settled _{market.question[:80]}_ → *{winner.outcome}*\n"
+                f"Realized P&L now `{self.portfolio.realized_pnl():+,.2f}` USD"
+            )
+        self.portfolio.snapshot(self._books)
+
     async def _announce_death(self, assessment) -> None:
         if self.store.get_state("death_announced"):
             return
@@ -297,6 +471,8 @@ class Agent:
         tasks = [
             asyncio.create_task(self._loop(self._scan_cycle, self.settings.scan_interval_seconds, "scan")),
             asyncio.create_task(self._loop(self._housekeeping, HOUSEKEEPING_SECONDS, "housekeeping")),
+            asyncio.create_task(self._loop(self._settle_cycle, SETTLE_SECONDS, "settle")),
+            asyncio.create_task(self._loop(self._forecast_cycle, FORECAST_SECONDS, "forecast")),
             asyncio.create_task(self.telegram.poll_forever()),
         ]
         try:
@@ -310,6 +486,7 @@ class Agent:
     async def shutdown(self) -> None:
         log.info("agent.shutdown")
         await self.gamma.aclose()
+        await self.browser.aclose()
         await self.telegram.aclose()
         self.store.close()
 
