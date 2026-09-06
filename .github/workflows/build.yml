@@ -2,7 +2,7 @@ name: build image
 
 on:
   push:
-    branches: [main, "claude/**"]
+    branches: [main, polyagent]
     tags: ["v*"]
   workflow_dispatch:
 
