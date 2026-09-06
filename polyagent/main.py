@@ -27,7 +27,10 @@ from polyagent.brain.calibration import CalibrationGate
 from polyagent.brain.client import BrainClient, BrainUnavailable, BudgetExhausted
 from polyagent.brain.thesis import ThesisBrain
 from polyagent.brain.triage import TriageBrain
+from polyagent.clients.budget import DailyRequestBudget
+from polyagent.clients.fred import FredClient
 from polyagent.clients.gamma import GammaClient
+from polyagent.clients.kalshi import KalshiClient
 from polyagent.clients.polymarket import EdgeChallengeError, PolymarketClient
 from polyagent.config import Settings, get_settings
 from polyagent.control.reports import nightly_report, positions_block, status_line
@@ -39,6 +42,8 @@ from polyagent.execution.router import build_executor
 from polyagent.logging_setup import configure as configure_logging
 from polyagent.risk.limits import LimitConfig, LimitEngine
 from polyagent.risk.treasury import HealthTier, Treasury
+from polyagent.sentiment.alphavantage import AlphaVantageSentiment
+from polyagent.strategies.cross_venue import CrossVenueStrategy
 from polyagent.strategies.llm_forecast import LLMForecastStrategy
 from polyagent.strategies.structural_arb import StructuralArbStrategy
 from polyagent.tools.browser import Browser
@@ -50,6 +55,10 @@ MARKET_REFRESH_SECONDS = 900
 HOUSEKEEPING_SECONDS = 300
 FORECAST_SECONDS = 3_600
 SETTLE_SECONDS = 1_800
+CROSS_VENUE_SECONDS = 1_800
+#: Reference data refresh. Alpha Vantage allows 25 requests a day, so this is
+#: a scheduled sweep, never per-market polling.
+REFERENCE_SECONDS = 21_600  # 6h
 #: Deep analyses per forecast cycle. The binding constraint is the LLM budget,
 #: not time, so this stays small and the shortlist is worked through gradually.
 THESIS_PER_CYCLE = 4
@@ -95,6 +104,20 @@ class Agent:
             min_edge=settings.min_edge,
         )
 
+        # Reference data. Kalshi is free and needs no key; FRED needs a free
+        # key; Alpha Vantage is capped at 25 requests a day on the free tier.
+        self.kalshi = KalshiClient()
+        self.fred = FredClient(settings.fred_api_key)
+        self.sentiment = AlphaVantageSentiment(
+            settings.alphavantage_api_key,
+            DailyRequestBudget(
+                self.store, "alphavantage", settings.alphavantage_daily_requests
+            ),
+        )
+        self.cross_venue = CrossVenueStrategy(
+            self.forecast, min_similarity=settings.cross_venue_min_similarity
+        )
+
         self.telegram = TelegramControl(settings.telegram_bot_token, settings.telegram_chat_id)
         self._register_commands()
 
@@ -107,6 +130,7 @@ class Agent:
         self._last_report_day: str | None = self.store.get_state("last_report_day")
         self._assessments: dict[str, object] = {}
         self._analysed: dict[str, float] = dict(self.store.get_state("analysed_at", {}) or {})
+        self._reference: dict[str, str] = dict(self.store.get_state("reference_data", {}) or {})
         self._stopping = asyncio.Event()
 
         # Counters reset by the daily report.
@@ -340,7 +364,7 @@ class Agent:
 
         for market in shortlist[:THESIS_PER_CYCLE]:
             try:
-                verdict = await self.thesis.analyse(market)
+                verdict = await self.thesis.analyse(market, context=self._reference_context())
             except (BudgetExhausted, BrainUnavailable) as exc:
                 log.info("forecast.analysis_stopped", reason=str(exc))
                 break
@@ -386,6 +410,89 @@ class Agent:
                     f"🧠 `forecast` on _{market.question[:80]}_\n"
                     f"cost `{result.cost_usd:.2f}` · EV `{decision.signal.edge_usd:.2f}` USD\n"
                     f"{signal.rationale[:300]}"
+                )
+
+    # --- reference data --------------------------------------------------
+
+    async def _reference_cycle(self) -> None:
+        """Refresh macro series and news sentiment on a schedule.
+
+        Deliberately infrequent. Alpha Vantage's free tier is 25 requests a
+        day, so this sweeps a handful of broad queries and caches the result
+        for the forecaster rather than asking per market.
+        """
+        context: dict[str, str] = {}
+
+        if self.fred.enabled:
+            snapshot = await self.fred.snapshot()
+            for name, observation in snapshot.items():
+                # The observation date matters as much as the value: monthly
+                # series can be six weeks stale by publication.
+                context[f"fred:{name}"] = f"{observation.value} (as of {observation.date})"
+
+        if self.sentiment.enabled:
+            for label, tickers, topics in (
+                ("crypto", "CRYPTO:BTC,CRYPTO:ETH", ""),
+                ("macro", "", "economy_macro,financial_markets"),
+            ):
+                reading = await self.sentiment.read(label, tickers=tickers, topics=topics)
+                if reading is not None and reading.is_meaningful:
+                    context[f"sentiment:{label}"] = reading.summary()
+
+        if context:
+            self._reference = context
+            self.store.set_state("reference_data", context)
+            log.info("reference.refreshed", entries=len(context))
+
+    def _reference_context(self) -> str:
+        if not self._reference:
+            return ""
+        return "\n".join(f"- {k}: {v}" for k, v in sorted(self._reference.items()))
+
+    # --- cross-venue -----------------------------------------------------
+
+    async def _cross_venue_cycle(self) -> None:
+        """Compare Polymarket against Kalshi and act on real disagreements."""
+        if not self.settings.enable_cross_venue or not self._markets:
+            return
+        assessment = self.treasury.assess(self.portfolio.equity(self._marks()))
+        if not assessment.can_trade:
+            return
+
+        references = await self.kalshi.fetch_open_markets()
+        if not references:
+            return
+        pairs = self.cross_venue.match(self._markets, references)
+
+        for pair in pairs:
+            signal = self.cross_venue.build_signal(
+                pair, self._books, self.portfolio.starting_bankroll, self._fee_bps
+            )
+            if signal is None:
+                continue
+            decision = self.limits.evaluate(signal, self._books, assessment.scale)
+            if not decision.approved or decision.signal is None:
+                continue
+            # Recorded like any other forecast so the cross_venue category
+            # accumulates its own calibration record.
+            yes = pair.market.token_for(Outcome.YES)
+            book = self._books.get(yes.token_id) if yes else None
+            self.store.record_forecast(
+                condition_id=pair.market.condition_id,
+                token_id=yes.token_id if yes else "",
+                category="cross_venue",
+                p_model=pair.reference_price or 0.5,
+                p_market=(book.best_ask if book and book.best_ask else 0.5),
+                model=f"kalshi:{pair.reference.ticker}",
+                rationale=signal.rationale[:2_000],
+            )
+            result = await self.executor.execute(decision.signal, self._books)
+            if result.ok:
+                self._trades += 1
+                await self.telegram.send(
+                    f"🔀 `cross_venue` on _{pair.market.question[:70]}_\n"
+                    f"Kalshi `{pair.reference_price:.3f}` vs Polymarket · "
+                    f"cost `{result.cost_usd:.2f}` USD"
                 )
 
     # --- settlement ------------------------------------------------------
@@ -475,6 +582,10 @@ class Agent:
             asyncio.create_task(self._loop(self._housekeeping, HOUSEKEEPING_SECONDS, "housekeeping")),
             asyncio.create_task(self._loop(self._settle_cycle, SETTLE_SECONDS, "settle")),
             asyncio.create_task(self._loop(self._forecast_cycle, FORECAST_SECONDS, "forecast")),
+            asyncio.create_task(self._loop(self._reference_cycle, REFERENCE_SECONDS, "reference")),
+            asyncio.create_task(
+                self._loop(self._cross_venue_cycle, CROSS_VENUE_SECONDS, "cross_venue")
+            ),
             asyncio.create_task(self.telegram.poll_forever()),
         ]
         try:
@@ -488,6 +599,9 @@ class Agent:
     async def shutdown(self) -> None:
         log.info("agent.shutdown")
         await self.gamma.aclose()
+        await self.kalshi.aclose()
+        await self.fred.aclose()
+        await self.sentiment.aclose()
         await self.browser.aclose()
         await self.telegram.aclose()
         self.store.close()

@@ -71,6 +71,23 @@ Agreeing with the price scores well and adds nothing; the only question is
 whether the model beats the price it would be trading against. Until it does,
 forecasts are recorded and scored and never sized.
 
+### 3. Cross-venue divergence — a second opinion, not an arbitrage
+
+Kalshi lists many of the same questions. When the two venues disagree, one of
+them is wrong.
+
+The tempting framing is arbitrage. It isn't: capturing a cross-venue spread
+means holding both legs, and this agent cannot trade on Kalshi. What's actually
+available is a one-sided bet on Polymarket, taken because another market
+disagrees with it — which is a forecast. So it's routed through the forecast
+path and inherits every gate: calibration, quarter-Kelly, the edge floor
+against the ask, the fee check, the portfolio limits.
+
+Matching is the real hazard. Two similar titles can settle on different
+criteria, and a false match isn't a slightly worse trade — it's a confident bet
+on a question the reference price was never about. The matcher is strict, and a
+market with two plausible matches is dropped rather than traded smaller.
+
 ### On X / Twitter sentiment
 
 Deliberately demoted to one optional feature behind an interface, off by
@@ -81,9 +98,28 @@ die-switch. Cheaper third-party resellers are scrapers with real continuity
 risk.
 
 Sentiment is also the weakest edge in prediction markets — it is the first thing
-everyone reaches for, and it is mostly already in the price. The default
-sentiment inputs are free: news RSS, order-flow imbalance, and the resolution
-sources themselves.
+everyone reaches for, and it is mostly already in the price.
+
+**Alpha Vantage replaces it, and is better for this than X was.** It returns
+articles already scored, with a per-ticker relevance weight, and the free tier
+covers a daily sweep at no cost. More usefully, a large class of Polymarket
+questions resolve on *published numbers* rather than mood — "will the Fed cut in
+March", "will CPI print above 3%" — and FRED serves those directly. Those stop
+being sentiment guesses and become data lookups.
+
+| Source | Cost | Used for |
+|---|---|---|
+| Polymarket Gamma + CLOB | free, no key | markets, books, fees |
+| Kalshi | free, no key | cross-venue divergence |
+| FRED | free key | CPI, fed funds, payrolls, treasury yields |
+| Alpha Vantage | free, **25 req/day** | news sentiment, recency-weighted |
+
+That 25/day cap is an architectural constraint, not a tuning knob: it means one
+scheduled sweep every six hours, cached in SQLite, never per-market polling. The
+budget is persisted, so a crash loop can't burn the day's quota. Alpha Vantage
+also signals throttling with HTTP 200 and an `Information` key rather than an
+error — a naive client reads that as "no news" and reports neutral sentiment
+forever, so it's handled explicitly.
 
 ---
 
@@ -114,7 +150,7 @@ On Polymarket the binding constraint is almost always book depth, not Kelly.
 
 ```bash
 python3 -m venv .venv && .venv/bin/pip install -e ".[dev]"
-.venv/bin/pytest -q                      # 117 tests, fully offline
+.venv/bin/pytest -q                      # 153 tests, fully offline
 
 cp deploy/.env.example .env              # edit: Telegram token is the useful part
 .venv/bin/polyagent
@@ -266,15 +302,17 @@ sizing is too aggressive for the depth available.
 
 ```
 polyagent/
-  clients/      Gamma discovery, CLOB wrapper, client-side rate limiting
+  clients/      Gamma discovery, CLOB wrapper, Kalshi, FRED, rate limits, budgets
   data/         domain model with book-walking fill math; SQLite store
-  strategies/   structural arbitrage, forecast, fee model
+  strategies/   structural arbitrage, cross-venue, forecast, fee model
   brain/        triage (Haiku), thesis (Opus), calibration gate, token pricing
   risk/         Kelly sizing, portfolio limits, treasury and the die-switch
   execution/    portfolio ledger, paper fills, live FOK + unwind, router
+  sentiment/    source interface and the Alpha Vantage adapter
   tools/        the agent's own browser and terminal, both sandboxed
   control/      Telegram bot and report rendering
-  main.py       asyncio supervisor: scan, forecast, settle, housekeeping
+  main.py       asyncio supervisor: scan, forecast, cross-venue, reference,
+                settle, housekeeping
 deploy/         Dockerfile, compose, deploy.sh, .env.example
 ```
 

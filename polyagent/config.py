@@ -91,7 +91,18 @@ class Settings(BaseSettings):
     soft_drawdown_pct: float = Field(default=0.10, gt=0, lt=1)
     hard_drawdown_pct: float = Field(default=0.25, gt=0, lt=1)
 
-    # --- sentiment -------------------------------------------------------
+    # --- sentiment and reference data ------------------------------------
+    alphavantage_api_key: str = ""
+    alphavantage_daily_requests: int = Field(default=25, ge=0)
+    """Free tier is 25/day, 5/min. A hard provider limit, not a tuning knob."""
+
+    fred_api_key: str = ""
+    """Free from the St. Louis Fed. No meaningful daily cap."""
+
+    enable_cross_venue: bool = True
+    """Kalshi comparison. Public read, no key, no cost."""
+    cross_venue_min_similarity: float = Field(default=0.86, gt=0, le=1)
+
     enable_x_sentiment: bool = False
     x_monthly_budget_usd: float = Field(default=0.0, ge=0)
     x_api_bearer: str = ""
