@@ -89,13 +89,27 @@ class CalibrationGate:
     def summary(self) -> str:
         scores = self._store.calibration_by_category(min_samples=1)
         if not scores:
-            return "_No resolved forecasts yet._"
+            return (
+                "_No resolved forecasts yet._\n"
+                f"Each category needs {self.min_samples} graded forecasts before "
+                f"it can trade."
+            )
         lines = ["*Calibration* (model vs market Brier, lower is better)"]
         for category, (model_brier, market_brier, n) in sorted(scores.items()):
             status = self.status(category)
             mark = "✅" if status.calibrated else "⏳"
+            # Show distance from the gate, not just the score: the useful
+            # question while bootstrapping is "how much longer", and the answer
+            # is either more samples or a better score, so name which.
+            if n < self.min_samples:
+                progress = f"{n}/{self.min_samples} graded"
+            else:
+                margin = market_brier - model_brier
+                progress = (
+                    f"n={n}, beats market by {margin:+.4f} "
+                    f"(needs {self.min_margin:+.4f})"
+                )
             lines.append(
-                f"{mark} `{category}`: {model_brier:.4f} vs {market_brier:.4f} "
-                f"({market_brier - model_brier:+.4f}, n={n})"
+                f"{mark} `{category}`: {model_brier:.4f} vs {market_brier:.4f} — {progress}"
             )
         return "\n".join(lines)

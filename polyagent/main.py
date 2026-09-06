@@ -55,7 +55,6 @@ log = structlog.get_logger(__name__)
 MARKET_REFRESH_SECONDS = 900
 HOUSEKEEPING_SECONDS = 300
 FORECAST_SECONDS = 3_600
-SETTLE_SECONDS = 1_800
 CROSS_VENUE_SECONDS = 1_800
 #: Reference data refresh. Alpha Vantage allows 25 requests a day, so this is
 #: a scheduled sweep, never per-market polling.
@@ -398,7 +397,29 @@ class Agent:
             for cid, a in assessments.items()
             if a.worth_analysis and cid in by_id and self._due_for_analysis(cid, now)
         ]
-        shortlist.sort(key=lambda m: m.liquidity_usd, reverse=True)
+
+        # A forecast teaches you nothing until its market settles, so spend the
+        # analysis budget where the answer arrives soonest. This is what makes
+        # the calibration gate reachable in days rather than months; it lowers
+        # no statistical bar, it just stops waiting on year-out elections.
+        if self.settings.forecast_max_hours > 0:
+            near = [
+                m for m in shortlist
+                if m.is_short_dated(self.settings.forecast_max_hours, now)
+            ]
+            skipped = len(shortlist) - len(near)
+            shortlist = near
+            if skipped:
+                log.info("forecast.long_dated_skipped", count=skipped)
+
+        if self.settings.prefer_short_dated:
+            # Soonest first, with liquidity breaking ties: a thin market that
+            # settles tonight still grades faster than a deep one next year.
+            shortlist.sort(
+                key=lambda m: (m.hours_to_resolution(now) or float("inf"), -m.liquidity_usd)
+            )
+        else:
+            shortlist.sort(key=lambda m: m.liquidity_usd, reverse=True)
 
         for market in shortlist[:THESIS_PER_CYCLE]:
             try:
@@ -618,7 +639,11 @@ class Agent:
         tasks = [
             asyncio.create_task(self._loop(self._scan_cycle, self.settings.scan_interval_seconds, "scan")),
             asyncio.create_task(self._loop(self._housekeeping, HOUSEKEEPING_SECONDS, "housekeeping")),
-            asyncio.create_task(self._loop(self._settle_cycle, SETTLE_SECONDS, "settle")),
+            asyncio.create_task(
+                self._loop(
+                    self._settle_cycle, self.settings.settle_interval_seconds, "settle"
+                )
+            ),
             asyncio.create_task(self._loop(self._forecast_cycle, FORECAST_SECONDS, "forecast")),
             asyncio.create_task(self._loop(self._reference_cycle, REFERENCE_SECONDS, "reference")),
             asyncio.create_task(

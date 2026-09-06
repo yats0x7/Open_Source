@@ -90,6 +90,27 @@ class Settings(BaseSettings):
     min_edge: float = Field(default=0.04, ge=0)
     """Minimum |model - market| before a forecast trade is considered."""
 
+    # --- forecast targeting (this is the calibration accelerator) ---------
+    prefer_short_dated: bool = True
+    """Analyse the soonest-resolving markets first.
+
+    The calibration gate needs resolved forecasts, and a forecast only teaches
+    you something once its market settles. Prioritising markets that settle in
+    hours rather than months is what turns a two-month wait into a few days,
+    without lowering the statistical bar at all.
+    """
+
+    forecast_max_hours: float = Field(default=72.0, ge=0)
+    """Skip markets resolving further out than this. 0 disables the filter.
+
+    Raise it once the categories you care about are calibrated; the short-dated
+    restriction is a bootstrapping tool, not a permanent strategy.
+    """
+
+    settle_interval_seconds: int = Field(default=600, ge=60)
+    """How often to check for resolved markets. Short-dated forecasting is only
+    fast if settlement is checked often enough to grade them promptly."""
+
     # --- treasury --------------------------------------------------------
     grace_period_days: int = Field(default=60, ge=0)
     death_windows: int = Field(default=2, ge=1)

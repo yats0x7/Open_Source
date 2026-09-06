@@ -12,6 +12,7 @@ import math
 import time
 from collections.abc import Iterable
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, Self
 
@@ -247,6 +248,54 @@ class Market:
         if len(winners) != 1:
             return None
         return winners[0]
+
+    @property
+    def resolves_at(self) -> float | None:
+        """End date as a UTC timestamp, or None if unparseable.
+
+        Gamma has served several shapes for this field, so all the known ones
+        are accepted. An unparseable date returns None and the market is then
+        treated as long-dated -- guessing a near date would push a market into
+        the fast-feedback path on no evidence at all.
+        """
+        raw = (self.end_date or "").strip()
+        if not raw:
+            return None
+        candidate = raw.replace("Z", "+00:00")
+        for parse in (
+            datetime.fromisoformat,
+            lambda v: datetime.strptime(v, "%Y-%m-%d"),
+            lambda v: datetime.strptime(v, "%Y-%m-%dT%H:%M:%S"),
+        ):
+            try:
+                parsed = parse(candidate)
+            except (TypeError, ValueError):
+                continue
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=UTC)
+            return parsed.timestamp()
+        return None
+
+    def hours_to_resolution(self, now: float | None = None) -> float | None:
+        """Hours until this market settles. None when the date is unknown."""
+        resolves_at = self.resolves_at
+        if resolves_at is None:
+            return None
+        now = now if now is not None else time.time()
+        return (resolves_at - now) / 3600.0
+
+    def is_short_dated(self, within_hours: float, now: float | None = None) -> bool:
+        """True for markets that settle soon enough to grade quickly.
+
+        This is what makes the calibration gate reachable in days rather than
+        months. A forecast on a year-out election teaches you nothing until the
+        election happens; a forecast on tonight's close is scored tonight. Same
+        statistical bar, far shorter clock.
+
+        A market whose date is unknown or already passed is excluded.
+        """
+        hours = self.hours_to_resolution(now)
+        return hours is not None and 0 < hours <= within_hours
 
     @property
     def is_binary(self) -> bool:

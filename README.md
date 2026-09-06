@@ -88,6 +88,25 @@ criteria, and a false match isn't a slightly worse trade — it's a confident be
 on a question the reference price was never about. The matcher is strict, and a
 market with two plausible matches is dropped rather than traded smaller.
 
+### Reaching the calibration gate quickly
+
+The gate above is the reason a forecasting agent normally takes months to
+become useful: it needs 30 *graded* forecasts per category, and a forecast is
+only graded once its market settles. Forecast a year-out election and you learn
+nothing for a year.
+
+So the agent spends its analysis budget on markets that settle **soonest**
+(`POLYAGENT_FORECAST_MAX_HOURS`, default 72). Polymarket lists hourly and daily
+markets alongside the long-dated ones; forecasting those means 30 graded
+answers in days rather than months.
+
+This lowers no statistical bar. The gate is unchanged — the agent just stops
+waiting on elections to find out whether it can forecast. Once a category is
+calibrated, raise the window or set it to `0`; the restriction is a
+bootstrapping tool, not a strategy.
+
+`/calibration` shows how far each category is from the gate.
+
 ### On X / Twitter sentiment
 
 Deliberately demoted to one optional feature behind an interface, off by

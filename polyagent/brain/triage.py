@@ -37,6 +37,10 @@ information edge, when it resolves on something unknowable, when it is near
 0.02 or 0.98 (little room to be usefully wrong), or when it turns on private
 information nobody outside the situation has.
 
+Prefer questions that resolve soon. A question settling in hours is worth more
+to us than an equally good one settling next year, because a forecast only
+teaches us anything once it has been graded.
+
 Also assign:
 - category: a stable, coarse label for scoring calibration over time
   (politics, economics, crypto, sports, tech, geopolitics, entertainment, other)
