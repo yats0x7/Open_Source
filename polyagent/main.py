@@ -32,6 +32,7 @@ from polyagent.clients.fred import FredClient
 from polyagent.clients.gamma import GammaClient
 from polyagent.clients.kalshi import KalshiClient
 from polyagent.clients.polymarket import EdgeChallengeError, PolymarketClient
+from polyagent.clients.ws import BookStream
 from polyagent.config import Settings, get_settings
 from polyagent.control.reports import nightly_report, positions_block, status_line
 from polyagent.control.telegram import TelegramControl
@@ -106,6 +107,7 @@ class Agent:
 
         # Reference data. Kalshi is free and needs no key; FRED needs a free
         # key; Alpha Vantage is capped at 25 requests a day on the free tier.
+        self.stream = BookStream(stale_after=settings.ws_stale_after_seconds)
         self.kalshi = KalshiClient()
         self.fred = FredClient(settings.fred_api_key)
         self.sentiment = AlphaVantageSentiment(
@@ -137,6 +139,7 @@ class Agent:
         self._scanned = 0
         self._signals_found = 0
         self._trades = 0
+        self._streamed = 0
 
     # --- control commands ------------------------------------------------
 
@@ -193,6 +196,20 @@ class Agent:
             lines.append(f"\nDaily burn: `{self.treasury.daily_burn():.3f}` USD")
             return "\n".join(lines)
 
+        @tg.command("stream")
+        async def _stream(_: list[str]) -> str:
+            stats = self.stream.stats()
+            if not self.settings.enable_websocket:
+                return "Streaming disabled; books come from REST polling."
+            age = stats["age"]
+            return (
+                f"*Book stream*\n"
+                f"connected: `{stats['connected']}`\n"
+                f"tracked: `{stats['tracked']}` · reconnects: `{stats['reconnects']}`\n"
+                f"last message: `{age if age is not None else 'never'}`s ago\n"
+                f"live last scan: `{self._streamed}` books, rest fell back to REST"
+            )
+
         @tg.command("calibration")
         async def _calibration(_: list[str]) -> str:
             return self.calibration.summary()
@@ -206,6 +223,7 @@ class Agent:
                 "`/report` full daily report\n"
                 "`/costs` cost breakdown\n"
                 "`/calibration` forecast score vs the market\n"
+                "`/stream` book stream health\n"
                 "`/halt` stop opening positions\n"
                 "`/resume` undo a halt\n"
                 "`/revive` undo a death (needs `confirm`)"
@@ -245,13 +263,33 @@ class Agent:
         self._last_market_refresh = time.time()
         log.info("markets.refreshed", count=len(markets))
 
+        if self.settings.enable_websocket:
+            await self.stream.start([t.token_id for m in markets for t in m.tokens])
+
     async def _refresh_books(self) -> None:
+        """Take live books from the stream; fetch the rest over REST.
+
+        The stream only offers books it can prove are fresh, so this is not a
+        preference between two sources -- anything it withholds genuinely needs
+        re-fetching. When the socket is healthy that is nothing; when it has
+        dropped, this degrades to exactly the old polling behaviour.
+        """
         token_ids = [t.token_id for m in self._markets for t in m.tokens]
         if not token_ids:
             return
-        self._books = await self.clob.get_books(token_ids)
+
+        books: dict[str, OrderBook] = {}
+        if self.settings.enable_websocket:
+            books = self.stream.fresh_books(token_ids)
+
+        missing = [t for t in token_ids if t not in books]
+        if missing:
+            books.update(await self.clob.get_books(missing))
+
+        self._books = books
         self._scanned = len(self._markets)
-        for book in self._books.values():
+        self._streamed = len(token_ids) - len(missing)
+        for book in books.values():
             self.store.record_book(book)
 
     async def _refresh_fees(self) -> None:
@@ -598,6 +636,7 @@ class Agent:
 
     async def shutdown(self) -> None:
         log.info("agent.shutdown")
+        await self.stream.stop()
         await self.gamma.aclose()
         await self.kalshi.aclose()
         await self.fred.aclose()
@@ -624,6 +663,25 @@ async def amain() -> None:
 
 
 def cli() -> None:
+    """Entry point. ``polyagent`` runs the agent; ``polyagent preflight`` checks
+    the configuration by calling every configured service once."""
+    import argparse
+    import sys
+
+    parser = argparse.ArgumentParser(prog="polyagent")
+    parser.add_argument(
+        "command",
+        nargs="?",
+        default="run",
+        choices=("run", "preflight"),
+        help="run the agent (default), or verify configuration and exit",
+    )
+    args = parser.parse_args()
+
+    if args.command == "preflight":
+        from polyagent.preflight import main as preflight_main
+
+        sys.exit(preflight_main())
     asyncio.run(amain())
 
 

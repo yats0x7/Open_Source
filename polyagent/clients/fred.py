@@ -53,8 +53,15 @@ class FredClient:
     async def aclose(self) -> None:
         await self._client.aclose()
 
-    async def observations(self, series_id: str, limit: int = 24) -> list[Observation]:
-        """Most recent observations, newest first. Empty on any failure."""
+    async def observations(
+        self, series_id: str, limit: int = 24, raise_on_error: bool = False
+    ) -> list[Observation]:
+        """Most recent observations, newest first.
+
+        Empty on failure by default, so a FRED outage degrades the forecaster's
+        context rather than stopping the agent. ``raise_on_error`` is for
+        preflight: there, "empty" and "your key is wrong" must not look alike.
+        """
         if not self.enabled:
             return []
         params = {
@@ -70,6 +77,8 @@ class FredClient:
             payload = resp.json()
         except (httpx.HTTPError, ValueError) as exc:
             log.warning("fred.fetch_failed", series_id=series_id, error=str(exc))
+            if raise_on_error:
+                raise
             return []
 
         out: list[Observation] = []
@@ -84,8 +93,10 @@ class FredClient:
                 continue
         return out
 
-    async def latest(self, series_id: str) -> Observation | None:
-        obs = await self.observations(series_id, limit=1)
+    async def latest(
+        self, series_id: str, raise_on_error: bool = False
+    ) -> Observation | None:
+        obs = await self.observations(series_id, limit=1, raise_on_error=raise_on_error)
         return obs[0] if obs else None
 
     async def snapshot(self) -> dict[str, Observation]:

@@ -150,7 +150,7 @@ On Polymarket the binding constraint is almost always book depth, not Kelly.
 
 ```bash
 python3 -m venv .venv && .venv/bin/pip install -e ".[dev]"
-.venv/bin/pytest -q                      # 153 tests, fully offline
+.venv/bin/pytest -q                      # 183 tests, fully offline
 
 cp deploy/.env.example .env              # edit: Telegram token is the useful part
 .venv/bin/polyagent
@@ -216,6 +216,56 @@ what `deploy.sh` pulls.
 
 ---
 
+## Verify your config before trusting it
+
+Every client here fails soft: a wrong Alpha Vantage key returns no articles, a
+bad FRED key returns an empty series, Telegram logs a warning and carries on.
+That is right for a process meant to run unattended for months — one dead
+dependency must not stop the agent — but it makes a typo look exactly like a
+quiet news day.
+
+So check it explicitly:
+
+```bash
+polyagent preflight
+```
+
+It calls each configured service once and reports what actually answered. It
+never places an order and never touches a private key, so it is safe to run
+against a live config. Exit codes: `0` all good, `1` running degraded, `2`
+blocked.
+
+```
+✅ config            mode=paper, bankroll=$500.00
+✅ polymarket gamma  3 markets, e.g. 'Will the Fed cut rates in March?'
+✅ polymarket clob   book bid 0.41 / ask 0.43, fee 0bps
+✅ kalshi            5 markets, e.g. FED-26MAR
+❌ fred              HTTPStatusError: 400 Bad Request
+⏭️  alpha vantage     no key - news sentiment disabled
+────────────────────────────────────────────────────────────
+USABLE, DEGRADED: fred failed. The agent will run without them
+and will not tell you again.
+```
+
+That last line is the point.
+
+## Book streaming
+
+Books stream live from the CLOB WebSocket, built from a snapshot plus
+`price_change` deltas. Structural arbitrage is contested — by the time a
+45-second poll notices a basket under a dollar, the fill is usually gone.
+
+The dangerous part of that optimisation is not the socket, it is staleness: a
+stream that quietly stops delivering leaves a well-formed book in memory that
+is minutes out of date, which is *worse* than polling because the agent acts on
+it confidently. So the stream only offers books it can prove are fresh
+(`POLYAGENT_WS_STALE_AFTER_SECONDS`, default 20), and anything it withholds is
+re-fetched over REST. A dropped socket degrades to exactly the old polling
+behaviour rather than to bad prices. `/stream` shows connection health.
+
+A delta arriving before any snapshot is dropped rather than used as a starting
+point — half a book has a huge spread, and a huge spread looks like arbitrage.
+
 ## Talking to it
 
 | Command | |
@@ -225,6 +275,7 @@ what `deploy.sh` pulls.
 | `/report` | the full daily report on demand |
 | `/costs` | lifetime cost by category and current burn |
 | `/calibration` | model Brier vs market Brier, per category |
+| `/stream` | book stream health: connected, reconnects, message age |
 | `/halt` | stop opening positions |
 | `/resume` | undo a halt |
 | `/revive` | undo a death (requires `confirm`) |
@@ -302,7 +353,8 @@ sizing is too aggressive for the depth available.
 
 ```
 polyagent/
-  clients/      Gamma discovery, CLOB wrapper, Kalshi, FRED, rate limits, budgets
+  clients/      Gamma discovery, CLOB wrapper, book stream, Kalshi, FRED,
+                rate limits, request budgets
   data/         domain model with book-walking fill math; SQLite store
   strategies/   structural arbitrage, cross-venue, forecast, fee model
   brain/        triage (Haiku), thesis (Opus), calibration gate, token pricing
@@ -313,6 +365,7 @@ polyagent/
   control/      Telegram bot and report rendering
   main.py       asyncio supervisor: scan, forecast, cross-venue, reference,
                 settle, housekeeping
+  preflight.py  config checker (polyagent preflight)
 deploy/         Dockerfile, compose, deploy.sh, .env.example
 ```
 

@@ -71,6 +71,11 @@ class Settings(BaseSettings):
     infra_monthly_usd: float = Field(default=4.5, ge=0)
     """Amortised daily by the treasury. Hetzner CX22 is ~EUR 3.79/mo."""
 
+    # --- streaming -------------------------------------------------------
+    enable_websocket: bool = True
+    """Live book stream. Falls back to REST per-token whenever it is stale."""
+    ws_stale_after_seconds: float = Field(default=20.0, gt=0)
+
     # --- scanning --------------------------------------------------------
     scan_interval_seconds: int = Field(default=45, ge=5)
     max_markets_tracked: int = Field(default=400, ge=1)
