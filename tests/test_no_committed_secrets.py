@@ -62,6 +62,13 @@ def test_gitignore_covers_env_files_at_every_depth():
 
 
 def test_no_tracked_file_contains_an_obvious_private_key():
+    # Assembled at runtime so this file does not contain the very markers it
+    # searches for -- otherwise the guard flags itself and has to be excluded,
+    # and an excluded file is exactly where a secret would hide.
+    markers = [
+        "-----BEGIN " + kind + " PRIVATE KEY-----"
+        for kind in ("RSA", "OPENSSH", "EC", "DSA", "PGP")
+    ]
     for path in tracked_files():
         full = REPO / path
         if not full.is_file() or full.suffix in {".png", ".jpg", ".db", ".bundle"}:
@@ -70,5 +77,5 @@ def test_no_tracked_file_contains_an_obvious_private_key():
             content = full.read_text(errors="ignore")
         except OSError:
             continue
-        assert "BEGIN RSA PRIVATE KEY" not in content, path
-        assert "BEGIN OPENSSH PRIVATE KEY" not in content, path
+        for marker in markers:
+            assert marker not in content, f"{path} contains a private key"
