@@ -158,12 +158,18 @@ class ThesisBrain:
             log.warning("thesis.tool_failed", tool=name, error=str(exc))
             return f"failed: {exc}", True
 
-    async def analyse(self, market: Market) -> Verdict | None:
+    async def analyse(self, market: Market, context: str = "") -> Verdict | None:
         question = (
             f"Question: {market.question}\n"
             f"Resolves: {market.end_date or 'unspecified'}\n"
             f"Outcomes: {', '.join(t.outcome for t in market.tokens)}"
         )
+        if context:
+            # Reference data the agent already holds -- macro prints, news
+            # sentiment. Supplied so the model does not spend a web search
+            # rediscovering a number that is already on disk. Still no market
+            # price: that omission is the point.
+            question += f"\n\nReference data already gathered:\n{context}"
         messages: list[dict[str, Any]] = [{"role": "user", "content": question}]
 
         for _round in range(MAX_TOOL_ROUNDS):
