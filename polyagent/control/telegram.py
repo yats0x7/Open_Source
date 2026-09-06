@@ -47,6 +47,15 @@ class TelegramControl:
     async def aclose(self) -> None:
         await self._client.aclose()
 
+    async def get_me(self) -> dict:
+        """Verify the bot token. Raises if Telegram rejects it."""
+        resp = await self._client.get("/getMe")
+        resp.raise_for_status()
+        payload = resp.json()
+        if not payload.get("ok"):
+            raise RuntimeError(f"Telegram rejected the token: {payload}")
+        return payload["result"]
+
     async def send(self, text: str, markdown: bool = True) -> None:
         """Best effort. A failed notification must never take the agent down."""
         if not self.enabled:

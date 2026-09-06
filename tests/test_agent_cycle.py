@@ -273,3 +273,80 @@ def test_settlement_scores_open_forecasts(agent):
     assert n == 1
     assert model_brier == pytest.approx(0.04)   # (0.8 - 1)^2
     assert market_brier == pytest.approx(0.25)  # (0.5 - 1)^2
+
+
+# --- streaming and REST fallback ------------------------------------------
+
+
+class CountingClob(StubClob):
+    """Records which tokens actually went out over REST."""
+
+    def __init__(self, books, fees=None):
+        super().__init__(books, fees)
+        self.rest_calls: list[list[str]] = []
+
+    async def get_books(self, token_ids):
+        self.rest_calls.append(sorted(token_ids))
+        return await super().get_books(token_ids)
+
+
+def stream_snapshot(token, bid, ask):
+    return {
+        "event_type": "book",
+        "asset_id": token,
+        "bids": [{"price": str(bid), "size": "5000"}],
+        "asks": [{"price": str(ask), "size": "5000"}],
+    }
+
+
+def test_fresh_stream_books_avoid_the_rest_call(agent):
+    agent.clob = CountingClob(arb_books())
+    now = __import__("time").time()
+    agent.stream.handle_payload(stream_snapshot("yes1", 0.39, 0.40), now=now)
+    agent.stream.handle_payload(stream_snapshot("no1", 0.54, 0.55), now=now)
+
+    run(agent._scan_cycle())
+
+    assert agent.clob.rest_calls == [], "everything was fresh; nothing needed re-fetching"
+    assert agent._streamed == 2
+
+
+def test_stale_stream_books_fall_back_to_rest(agent):
+    agent.clob = CountingClob(arb_books())
+    stale = __import__("time").time() - 3_600
+    agent.stream.handle_payload(stream_snapshot("yes1", 0.39, 0.40), now=stale)
+    agent.stream.handle_payload(stream_snapshot("no1", 0.54, 0.55), now=stale)
+
+    run(agent._scan_cycle())
+
+    assert agent.clob.rest_calls == [["no1", "yes1"]], "stale books must be re-fetched"
+    assert agent._streamed == 0
+    # And the cycle still worked off the REST data.
+    assert len(agent.portfolio.open_positions()) == 2
+
+
+def test_partial_stream_coverage_fetches_only_the_gap(agent):
+    agent.clob = CountingClob(arb_books())
+    now = __import__("time").time()
+    agent.stream.handle_payload(stream_snapshot("yes1", 0.39, 0.40), now=now)
+
+    run(agent._scan_cycle())
+
+    assert agent.clob.rest_calls == [["no1"]]
+    assert agent._streamed == 1
+
+
+def test_streaming_can_be_disabled(tmp_path):
+    settings = Settings(
+        data_dir=tmp_path, starting_bankroll_usd=1_000.0, enable_websocket=False
+    )
+    a = Agent(settings)
+    a.gamma = StubGamma([arb_market()])
+    a.clob = CountingClob(arb_books())
+    now = __import__("time").time()
+    a.stream.handle_payload(stream_snapshot("yes1", 0.39, 0.40), now=now)
+
+    run(a._scan_cycle())
+
+    assert a.clob.rest_calls == [["no1", "yes1"]], "disabled means REST for everything"
+    assert a._streamed == 0

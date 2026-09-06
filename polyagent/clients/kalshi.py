@@ -94,8 +94,16 @@ class KalshiClient:
     async def aclose(self) -> None:
         await self._client.aclose()
 
-    async def fetch_open_markets(self, limit: int = 500) -> list[KalshiMarket]:
-        """Page through open markets. Cursor-paginated, unauthenticated."""
+    async def fetch_open_markets(
+        self, limit: int = 500, raise_on_error: bool = False
+    ) -> list[KalshiMarket]:
+        """Page through open markets. Cursor-paginated, unauthenticated.
+
+        Swallows transport errors by default so one bad cycle cannot take the
+        agent down. ``raise_on_error`` inverts that for preflight, where an
+        empty list and a 403 mean very different things and reporting the
+        former for the latter sends you looking for the wrong problem.
+        """
         markets: list[KalshiMarket] = []
         cursor: str | None = None
         while len(markets) < limit:
@@ -108,6 +116,8 @@ class KalshiClient:
                 payload = resp.json()
             except (httpx.HTTPError, ValueError) as exc:
                 log.warning("kalshi.fetch_failed", error=str(exc))
+                if raise_on_error and not markets:
+                    raise
                 break
 
             rows = payload.get("markets", [])
